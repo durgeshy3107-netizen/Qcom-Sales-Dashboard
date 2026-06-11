@@ -73,113 +73,72 @@ def to_num(series):
     ).fillna(0)
 
 
-def process_sheet(df, platform_name, month_filter=None):
-    df = df.copy()
-    df.columns = [str(c).strip() for c in df.columns]
-    df = df.dropna(how='all')
-
-    # Apply month filter from Invoice Month column
-    if month_filter and 'Invoice Month' in df.columns:
-        df['_month_parsed'] = pd.to_datetime(df['Invoice Month'], errors='coerce')
-        try:
-            target = datetime.strptime(month_filter, '%b %Y')
-            df = df[
-                (df['_month_parsed'].dt.year  == target.year) &
-                (df['_month_parsed'].dt.month == target.month)
-            ]
-        except ValueError:
-            pass
-
-    ordered_col = find_col(df, ORDERED_QTY_ALIASES)
-    payment_col = find_col(df, PAYMENT_ALIASES)
-
-    ordered   = to_num(df[ordered_col])    if ordered_col   else pd.Series(0, index=df.index)
-    dispatch  = to_num(df['Dispatch Qty']) if 'Dispatch Qty' in df.columns else pd.Series(0, index=df.index)
-    grn_qty   = to_num(df['GRN Qty'])      if 'GRN Qty'     in df.columns else pd.Series(0, index=df.index)
-    damaged   = to_num(df['Damaged Qty'])  if 'Damaged Qty' in df.columns else pd.Series(0, index=df.index)
-    short_qty = to_num(df['Short Qty'])    if 'Short Qty'   in df.columns else pd.Series(0, index=df.index)
-    excess    = to_num(df['Excess Qty'])   if 'Excess Qty'  in df.columns else pd.Series(0, index=df.index)
-    rejected  = to_num(df['Total Rejected Qty']) if 'Total Rejected Qty' in df.columns else (damaged + short_qty + excess)
-    dn_val    = to_num(df['DN Value'])       if 'DN Value'       in df.columns else pd.Series(0, index=df.index)
-    grn_val   = to_num(df['GRN Value'])      if 'GRN Value'      in df.columns else pd.Series(0, index=df.index)
-    incl_gst  = to_num(df['Including GST'])  if 'Including GST'  in df.columns else pd.Series(0, index=df.index)
-    excl_gst  = to_num(df['Excluding GST'])  if 'Excluding GST'  in df.columns else pd.Series(0, index=df.index)
-
-    # Deduplicate by Invoice No — payment is invoice-level but rows repeat per SKU
-    if payment_col and 'Invoice No' in df.columns:
-        df['_payment_raw'] = to_num(df[payment_col])
-        tot_payment = float(
-            df.drop_duplicates(subset=['Invoice No'])['_payment_raw'].sum()
-        )
-    elif payment_col:
-        tot_payment = float(to_num(df[payment_col]).sum())
+def process_sheet_optimized(df, platform_name, month_filter=None):
+    if month_filter:
+        df = df[df['_month_str'] == month_filter]
+        
+    if payment_col := find_col(df, PAYMENT_ALIASES):
+        if 'Invoice No' in df.columns:
+            tot_payment = float(df.drop_duplicates(subset=['Invoice No'])['_payment_raw'].sum())
+        else:
+            tot_payment = float(df['_payment_raw'].sum())
     else:
         tot_payment = 0.0
-
-    tot_ordered  = float(ordered.sum())
-    tot_dispatch = float(dispatch.sum())
-    tot_grn      = float(grn_qty.sum())
-    tot_rejected = float(rejected.sum())
-    tot_damaged  = float(damaged.sum())
-    tot_short    = float(short_qty.sum())
-    tot_excess   = float(excess.sum())
-    tot_dn       = float(dn_val.sum())
-    tot_grn_val  = float(grn_val.sum())
-    tot_incl_gst = float(incl_gst.sum())
-    tot_excl_gst = float(excl_gst.sum())
-
+        
+    tot_ordered  = float(df['_ordered'].sum())
+    tot_dispatch = float(df['_dispatch'].sum())
+    tot_grn      = float(df['_grn'].sum())
+    tot_rejected = float(df['_rejected'].sum())
+    tot_damaged  = float(df['_damaged'].sum())
+    tot_short    = float(df['_short'].sum())
+    tot_excess   = float(df['_excess'].sum())
+    tot_dn       = float(df['_dn_val'].sum())
+    tot_grn_val  = float(df['_grn_val'].sum())
+    tot_incl_gst = float(df['_incl_gst'].sum())
+    tot_excl_gst = float(df['_excl_gst'].sum())
+    
     fill_rate       = round(tot_dispatch / tot_ordered  * 100, 1) if tot_ordered  > 0 else 0
     acceptance_rate = round(tot_grn      / tot_dispatch * 100, 1) if tot_dispatch > 0 else 0
     rejection_rate  = round(tot_rejected / tot_dispatch * 100, 1) if tot_dispatch > 0 else 0
     payment_pct     = round(tot_payment  / tot_grn_val  * 100, 1) if tot_grn_val  > 0 else 0
-
-    # GRN Status
+    
     grn_status = {}
     if 'GRN Status' in df.columns:
         vc = df['GRN Status'].astype(str).str.strip()
         vc = vc[vc.notna() & ~vc.isin(['nan', '0', ''])]
         grn_status = {k: int(v) for k, v in vc.value_counts().items()}
-
-    # Delivery outcome
+        
     log_remark = {}
     if 'Log. Remark' in df.columns:
         vc = df['Log. Remark'].astype(str).str.strip()
         vc = vc[vc.notna() & ~vc.isin(['nan', ''])]
         log_remark = {k: int(v) for k, v in vc.value_counts().items()}
-
-    # Monthly trend (only meaningful when month_filter is None)
+        
     monthly = []
-    if not month_filter and 'Invoice Month' in df.columns:
-        df['_month'] = pd.to_datetime(df['Invoice Month'], errors='coerce')
-        df['_dispatch'] = dispatch
-        df['_grn']      = grn_qty
-        df['_dn_val']   = dn_val
-        df['_grn_val']  = grn_val
-        grp = df.dropna(subset=['_month']).groupby('_month').agg(
-            dispatch=('_dispatch', 'sum'),
-            grn=('_grn', 'sum'),
-            dn_val=('_dn_val', 'sum'),
-            grn_val=('_grn_val', 'sum'),
-        ).reset_index().sort_values('_month')
-        for _, row in grp.iterrows():
-            monthly.append({
-                'month':    row['_month'].strftime('%b %Y'),
-                'dispatch': round(float(row['dispatch']), 0),
-                'grn':      round(float(row['grn']), 0),
-                'dn_val':   round(float(row['dn_val']), 0),
-                'grn_val':  round(float(row['grn_val']), 0),
-            })
-
-    # City breakdown
+    if not month_filter and 'Invoice Month' in df.columns and not df.empty:
+        df_valid = df.dropna(subset=['_month_parsed'])
+        if not df_valid.empty:
+            grp = df_valid.groupby(['_month_str', '_month_parsed']).agg(
+                dispatch=('_dispatch', 'sum'),
+                grn=('_grn', 'sum'),
+                dn_val=('_dn_val', 'sum'),
+                grn_val=('_grn_val', 'sum'),
+            ).reset_index().sort_values('_month_parsed')
+            for _, row in grp.iterrows():
+                monthly.append({
+                    'month':    row['_month_str'],
+                    'dispatch': round(float(row['dispatch']), 0),
+                    'grn':      round(float(row['grn']), 0),
+                    'dn_val':   round(float(row['dn_val']), 0),
+                    'grn_val':  round(float(row['grn_val']), 0),
+                })
+                
     city_data = []
-    if 'City' in df.columns:
-        df['_dispatch'] = dispatch
-        df['_grn']      = grn_qty
-        df['_rej']      = rejected
+    if 'City' in df.columns and not df.empty:
         grp = df[df['City'].astype(str).str.strip() != ''].groupby('City').agg(
             dispatch=('_dispatch', 'sum'),
             grn=('_grn', 'sum'),
-            rejected=('_rej', 'sum'),
+            rejected=('_rejected', 'sum'),
         ).reset_index().sort_values('dispatch', ascending=False).head(10)
         for _, row in grp.iterrows():
             city_data.append({
@@ -188,24 +147,20 @@ def process_sheet(df, platform_name, month_filter=None):
                 'grn':      round(float(row['grn']), 0),
                 'rejected': round(float(row['rejected']), 0),
             })
-
-    # Top SKUs by dispatch
-    sku_col  = find_col(df, ['Zeel Code', 'ZEEL CODE', 'Zeel code'])
+            
     top_skus = []
-    if sku_col:
-        df['_sku_dispatch'] = dispatch
-        df['_sku_rej'] = rejected
-        grp = df[df[sku_col].astype(str).str.strip().notna()].groupby(sku_col).agg(
-            dispatch=('_sku_dispatch', 'sum'),
-            rejected=('_sku_rej', 'sum'),
+    if not df.empty:
+        grp = df[df['_sku_code'] != 'Unknown'].groupby('_sku_code').agg(
+            dispatch=('_dispatch', 'sum'),
+            rejected=('_rejected', 'sum'),
         ).reset_index().sort_values('dispatch', ascending=False).head(8)
         for _, row in grp.iterrows():
             top_skus.append({
-                'sku':      str(row[sku_col])[:45],
+                'sku':      str(row['_sku_code'])[:45],
                 'dispatch': round(float(row['dispatch']), 0),
                 'rejected': round(float(row['rejected']), 0),
             })
-
+            
     return {
         'platform':  platform_name,
         'row_count': len(df),
@@ -242,7 +197,7 @@ def process_sheet(df, platform_name, month_filter=None):
 
 def build_summary(platforms):
     k = [p['kpis'] for p in platforms]
-
+    
     tot_ordered  = sum(x['ordered']  for x in k)
     tot_dispatch = sum(x['dispatch'] for x in k)
     tot_grn      = sum(x['grn']      for x in k)
@@ -250,7 +205,7 @@ def build_summary(platforms):
     tot_dn       = sum(x['dn_value'] for x in k)
     tot_grn_val  = sum(x['grn_value'] for x in k)
     tot_payment  = sum(x['payment']  for x in k)
-
+    
     totals = {
         'ordered':         round(tot_ordered,  0),
         'dispatch':        round(tot_dispatch, 0),
@@ -269,7 +224,7 @@ def build_summary(platforms):
         'dispatch_incl_gst': round(sum(x['dispatch_incl_gst'] for x in k), 0),
         'dispatch_excl_gst': round(sum(x['dispatch_excl_gst'] for x in k), 0),
     }
-
+    
     labels = [p['platform'] for p in platforms]
     platform_comparison = {
         'labels':          labels,
@@ -282,8 +237,7 @@ def build_summary(platforms):
         'grn_value':       [p['kpis']['grn_value']       for p in platforms],
         'payment':         [p['kpis']['payment']         for p in platforms],
     }
-
-    # Merge monthly trends from all platforms
+    
     month_map = {}
     for p in platforms:
         for m in p['monthly']:
@@ -294,11 +248,11 @@ def build_summary(platforms):
             month_map[key]['grn']      += m['grn']
             month_map[key]['dn_val']   += m['dn_val']
             month_map[key]['grn_val']  += m['grn_val']
-
+            
     def sort_key(e):
         try:    return datetime.strptime(e['month'], '%b %Y')
         except: return datetime.min
-
+        
     return {
         'kpis':               totals,
         'platform_comparison': platform_comparison,
@@ -317,99 +271,112 @@ def get_sku_identifiers(df):
     return sku_code_col, sku_desc_col
 
 
-def parse_sku_data(filepath):
-    xl = pd.ExcelFile(filepath)
+def extract_sku_data_from_preprocessed(preprocessed_dfs):
     records = []
-    
-    for sheet in xl.sheet_names:
-        display = PLATFORM_DISPLAY.get(sheet)
-        if display:
-            df = pd.read_excel(filepath, sheet_name=sheet)
-            df.columns = [str(c).strip() for c in df.columns]
-            
-            # Skip if dispatch quantity column is missing
-            if 'Dispatch Qty' not in df.columns:
-                continue
-                
-            sku_code_col, sku_desc_col = get_sku_identifiers(df)
-            vendor_col = find_col(df, ['Vendor', 'VENDOR', 'vendor'])
-            month_col = find_col(df, ['Invoice Month', 'Invoice month'])
-            
-            # Create standard temp df
-            df_temp = pd.DataFrame()
-            df_temp['dispatch_qty'] = to_num(df['Dispatch Qty'])
-            df_temp['platform'] = display
-            
-            df_temp['sku_code'] = df[sku_code_col].astype(str).str.strip().fillna('Unknown') if sku_code_col else 'Unknown'
-            df_temp['sku_desc'] = df[sku_desc_col].astype(str).str.strip().fillna('Unknown') if sku_desc_col else df_temp['sku_code']
-            df_temp['vendor'] = df[vendor_col].astype(str).str.strip().fillna('Unknown') if vendor_col else 'Unknown'
-            
-            if month_col:
-                df_temp['month_raw'] = pd.to_datetime(df[month_col], errors='coerce')
-                df_temp['month'] = df_temp['month_raw'].dt.strftime('%b %Y').fillna('Unknown')
-            else:
-                df_temp['month'] = 'Unknown'
-                
-            df_temp = df_temp[df_temp['dispatch_qty'] > 0]
-            
-            if not df_temp.empty:
-                grp = df_temp.groupby(['platform', 'vendor', 'month', 'sku_code', 'sku_desc']).agg(
-                    dispatch_qty=('dispatch_qty', 'sum')
-                ).reset_index()
-                records.extend(grp.to_dict(orient='records'))
-                
+    for platform, df in preprocessed_dfs.items():
+        df_temp = df[df['_dispatch'] > 0]
+        if not df_temp.empty:
+            grp = df_temp.groupby(['_vendor', '_month_str', '_sku_code', '_sku_desc']).agg(
+                dispatch_qty=('_dispatch', 'sum')
+            ).reset_index()
+            grp = grp.rename(columns={
+                '_vendor': 'vendor',
+                '_month_str': 'month',
+                '_sku_code': 'sku_code',
+                '_sku_desc': 'sku_desc'
+            })
+            grp['platform'] = platform
+            records.extend(grp.to_dict(orient='records'))
     return records
 
 
 def parse_excel_file(filepath, filename):
-    # Compute and cache SKU data
+    xl = pd.ExcelFile(filepath)
+    relevant_sheets = [s for s in xl.sheet_names if s in PLATFORM_DISPLAY]
+    
+    raw_dfs = {}
+    for s in relevant_sheets:
+        raw_dfs[PLATFORM_DISPLAY[s]] = xl.parse(s)
+        
+    if not raw_dfs:
+        raise ValueError('No recognised platform sheets found.')
+        
+    preprocessed_dfs = {}
+    for display, df in raw_dfs.items():
+        df = df.copy()
+        df.columns = [str(c).strip() for c in df.columns]
+        df = df.dropna(how='all')
+        
+        if 'Invoice Month' in df.columns:
+            df['_month_parsed'] = pd.to_datetime(df['Invoice Month'], errors='coerce')
+            df['_month_str'] = df['_month_parsed'].dt.strftime('%b %Y').fillna('Unknown')
+        else:
+            df['_month_parsed'] = pd.NaT
+            df['_month_str'] = 'Unknown'
+            
+        ordered_col = find_col(df, ORDERED_QTY_ALIASES)
+        payment_col = find_col(df, PAYMENT_ALIASES)
+        sku_code_col, sku_desc_col = get_sku_identifiers(df)
+        vendor_col = find_col(df, ['Vendor', 'VENDOR', 'vendor'])
+        
+        df['_ordered'] = to_num(df[ordered_col]) if ordered_col else pd.Series(0, index=df.index)
+        df['_dispatch'] = to_num(df['Dispatch Qty']) if 'Dispatch Qty' in df.columns else pd.Series(0, index=df.index)
+        df['_grn'] = to_num(df['GRN Qty']) if 'GRN Qty' in df.columns else pd.Series(0, index=df.index)
+        df['_damaged'] = to_num(df['Damaged Qty']) if 'Damaged Qty' in df.columns else pd.Series(0, index=df.index)
+        df['_short'] = to_num(df['Short Qty']) if 'Short Qty' in df.columns else pd.Series(0, index=df.index)
+        df['_excess'] = to_num(df['Excess Qty']) if 'Excess Qty' in df.columns else pd.Series(0, index=df.index)
+        
+        if 'Total Rejected Qty' in df.columns:
+            df['_rejected'] = to_num(df['Total Rejected Qty'])
+        else:
+            df['_rejected'] = df['_damaged'] + df['_short'] + df['_excess']
+            
+        df['_dn_val'] = to_num(df['DN Value']) if 'DN Value' in df.columns else pd.Series(0, index=df.index)
+        df['_grn_val'] = to_num(df['GRN Value']) if 'GRN Value' in df.columns else pd.Series(0, index=df.index)
+        df['_incl_gst'] = to_num(df['Including GST']) if 'Including GST' in df.columns else pd.Series(0, index=df.index)
+        df['_excl_gst'] = to_num(df['Excluding GST']) if 'Excluding GST' in df.columns else pd.Series(0, index=df.index)
+        
+        df['_sku_code'] = df[sku_code_col].astype(str).str.strip().fillna('Unknown') if sku_code_col else 'Unknown'
+        df['_sku_desc'] = df[sku_desc_col].astype(str).str.strip().fillna('Unknown') if sku_desc_col else df['_sku_code']
+        df['_vendor'] = df[vendor_col].astype(str).str.strip().fillna('Unknown') if vendor_col else 'Unknown'
+        
+        if payment_col:
+            df['_payment_raw'] = to_num(df[payment_col])
+        else:
+            df['_payment_raw'] = pd.Series(0.0, index=df.index)
+            
+        preprocessed_dfs[display] = df
+        
     try:
-        dashboard_state['sku_data'] = parse_sku_data(filepath)
+        dashboard_state['sku_data'] = extract_sku_data_from_preprocessed(preprocessed_dfs)
     except Exception as e:
         print(f"Error parsing SKU data: {e}")
         dashboard_state['sku_data'] = []
         
-    xl = pd.ExcelFile(filepath)
-
-    # Cache all sheet DataFrames
-    sheet_dfs = {}
-    for sheet in xl.sheet_names:
-        display = PLATFORM_DISPLAY.get(sheet)
-        if display:
-            df = pd.read_excel(filepath, sheet_name=sheet)
-            df.columns = [str(c).strip() for c in df.columns]
-            sheet_dfs[display] = df
-
-    if not sheet_dfs:
-        raise ValueError('No recognised platform sheets found.')
-
-    # Collect all unique months across all sheets
     all_months_set = set()
-    for display, df in sheet_dfs.items():
-        if 'Invoice Month' in df.columns:
-            months = pd.to_datetime(df['Invoice Month'], errors='coerce').dropna()
-            for m in months:
-                all_months_set.add(m.strftime('%b %Y'))
-
+    for display, df in preprocessed_dfs.items():
+        if '_month_str' in df.columns:
+            for m in df['_month_str'].unique():
+                if m != 'Unknown':
+                    all_months_set.add(m)
+                    
     def sort_month(m):
         try:    return datetime.strptime(m, '%b %Y')
         except: return datetime.min
-
+        
     all_months = sorted(all_months_set, key=sort_month)
-
-    # Full data (all months combined)
-    platforms_all = [process_sheet(df, display) for display, df in sheet_dfs.items()]
+    
+    platforms_all = [process_sheet_optimized(df, display) for display, df in preprocessed_dfs.items()]
     summary_all   = build_summary(platforms_all)
-
-    # Per-month slices — pre-compute so frontend filters instantly
+    
     monthly_views = {}
     for month in all_months:
-        p_month = [process_sheet(df, display, month_filter=month) for display, df in sheet_dfs.items()]
+        p_month = [process_sheet_optimized(df, display, month_filter=month) for display, df in preprocessed_dfs.items()]
         monthly_views[month] = {
             'summary':   build_summary(p_month),
             'platforms': p_month,
         }
-
+        
     return {
         'filename':      filename,
         'all_months':    all_months,
@@ -417,6 +384,7 @@ def parse_excel_file(filepath, filename):
         'platforms':     platforms_all,
         'monthly_views': monthly_views,
     }
+
 
 
 @app.route('/')
