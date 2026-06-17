@@ -2,6 +2,9 @@ import os
 import re
 import urllib.request
 import pandas as pd
+import socket
+# socket.setdefaulttimeout(45)
+
 from flask import Flask, render_template, request, jsonify
 from werkzeug.utils import secure_filename
 from datetime import datetime
@@ -36,7 +39,7 @@ def download_google_sheet(spreadsheet_id, dest_path):
         export_url,
         headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'}
     )
-    with urllib.request.urlopen(req, timeout=15) as response:
+    with urllib.request.urlopen(req, timeout=45) as response:
         with open(dest_path, 'wb') as f:
             f.write(response.read())
 
@@ -49,6 +52,7 @@ PLATFORM_DISPLAY = {
     'Master Data Blinkit':   'Blinkit',
     'Master Data Dmart':     'Dmart',
     'Master Data BB':        'Big Basket',
+    'Master Data Reliance':  'Reliance',
 }
 
 
